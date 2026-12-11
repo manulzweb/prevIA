@@ -1,0 +1,9 @@
+dist
+coverage
+pnpm-lock.yaml
+src/lib/api/schema.d.ts
+playwright-report
+test-results
+public/maplibre
+src/test/fixtures/*.json
+proxy-headers.inc

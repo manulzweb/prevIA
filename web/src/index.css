@@ -1,0 +1,130 @@
+@import '@fontsource-variable/figtree';
+@import '@fontsource-variable/bricolage-grotesque';
+@import './theme/civic.css';
+@import './theme/fluid.css';
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(circle at 88% -10%, color-mix(in srgb, var(--civic-arroyo) 10%, transparent), transparent 32rem),
+      var(--civic-bg);
+    color: var(--civic-text);
+    font-family: var(--civic-font);
+    line-height: 1.5;
+  }
+  :where(h1, h2, h3, h4, p, dl, dd, ul, ol, figure, fieldset) {
+    margin: 0;
+  }
+  :where(ul, ol, fieldset) {
+    padding: 0;
+  }
+  :where(fieldset) {
+    min-width: 0;
+    border: 0;
+  }
+  :where(button, input, select, textarea) {
+    font: inherit;
+  }
+  :where(a) {
+    color: inherit;
+    text-decoration: inherit;
+  }
+  :where(img, svg, video, canvas) {
+    vertical-align: middle;
+  }
+  :where(h1, h2, h3) {
+    font-family: var(--civic-font-display);
+    font-weight: 700;
+    font-variation-settings: 'wdth' 92;
+  }
+  :where(table, .tabular) {
+    font-variant-numeric: tabular-nums;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--civic-gold) 55%, white);
+    color: var(--civic-text);
+  }
+  :focus-visible {
+    outline: 2px solid var(--civic-focus);
+    outline-offset: 2px;
+  }
+  html {
+    scrollbar-color: var(--civic-ink-line) transparent;
+  }
+  input[type='range'] {
+    accent-color: var(--civic-action);
+  }
+}
+
+/* The civic interface keeps the map and data cards visually connected: a
+   warm paper canvas, deep marine chrome and small arroyo signals. */
+body {
+  min-width: 320px;
+}
+
+.maplibregl-ctrl-group {
+  border: 1px solid var(--civic-border);
+}
+.maplibregl-ctrl-attrib,
+.maplibregl-ctrl-scale {
+  background: var(--civic-surface);
+  color: var(--civic-text);
+}
+.maplibregl-ctrl-attrib a {
+  color: var(--civic-text);
+}
+
+@page {
+  size: A4;
+  margin: 14mm;
+}
+
+@media print {
+  body {
+    background: #fff;
+    color: #000;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .no-print {
+    display: none !important;
+  }
+  /* Keep brand colour on charts, badges and glyphs; keep cards and tables whole across pages. */
+  section,
+  figure,
+  table,
+  tr,
+  dl {
+    break-inside: avoid;
+  }
+  h1,
+  h2,
+  h3 {
+    break-after: avoid;
+    color: var(--civic-ink);
+  }
+  /* A printed sheet carries its origin: brand line at the top of the first page. */
+  #root::before {
+    content: 'PrevIA · Territorio Previene';
+    display: block;
+    margin-block-end: 6mm;
+    padding-block-end: 2mm;
+    border-bottom: 2px solid var(--civic-gold);
+    color: var(--civic-ink);
+    font-family: var(--civic-font-display);
+    font-size: 11pt;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+  }
+}

@@ -1,0 +1,2049 @@
+openapi: 3.0.3
+info:
+  title: Territorio Previene API
+  version: 1.1.0
+  description: |
+    Single API contract (v1.0.0, English). Merges contract 0.4.0 (frontend branch) with the routes the
+    backend already implements (ingestions/restore, plan summary/detail/CSV, rain alerts).
+    Spanish → English equivalences: docs/coordination/NAMING.md.
+
+    Decisions: D-026 (NestJS + Better Auth + PostgreSQL + Python cleaning pipeline), D-029 (5 roles),
+    D-030 (soft delete only), D-031 (simulation/production mode).
+    Authentication: Better Auth session cookie under /api/auth/*. Permissions are enforced server-side (`x-roles`).
+    Public view: aggregates only, never property ids or household data.
+
+    Conventions: JSON properties in camelCase; enum values in snake_case English; path segments in kebab-case;
+    errors always use the `Error` schema with an UPPER_SNAKE_CASE `code`.
+    User-facing text (e.g. `message`, recommendations) stays in Spanish.
+servers:
+  - url: /api
+tags:
+  - { name: ingestions, description: "Data upload, validation and publication (admin)" }
+  - { name: risk, description: "Properties, score, level and explanation" }
+  - { name: plan, description: "Intervention plan by zone, simulation and indicators" }
+  - { name: alerts, description: "Rain alerts and context layers" }
+  - { name: public, description: "Aggregates without household data" }
+  - { name: users, description: "Users, roles, field zones, family invitations" }
+  - { name: family, description: "Household view for the family role" }
+  - { name: notifications, description: "Bonus P1" }
+  - { name: messages, description: "Outbound message queue (BullMQ), email/SMS templates and admin dashboard" }
+  - { name: system, description: "Health and configuration" }
+  - { name: audit, description: "Audit log of staff actions (admin)" }
+  - { name: field, description: "Field visits with photo and geolocation" }
+  - { name: consent, description: "Ley 1581 de 2012 consent: privacy notice, records and pre-send check" }
+  - { name: reports, description: "PDF reports per zone" }
+
+security:
+  - session: []
+
+components:
+  securitySchemes:
+    session: { type: apiKey, in: cookie, name: better-auth.session_token }
+
+  parameters:
+    IngestionId: { name: ingestionId, in: path, required: true, schema: { type: string, format: uuid } }
+    PropertyId: { name: propertyId, in: path, required: true, description: "Source `id_inmueble` (e.g. INM-00001)", schema: { type: string } }
+    ZoneId: { name: zoneId, in: path, required: true, description: "Source `id_zona` (e.g. ZI-01)", schema: { type: string } }
+    UserId: { name: userId, in: path, required: true, schema: { type: string } }
+    HouseholdId: { name: householdId, in: path, required: true, description: "Source `id_hogar` (e.g. HOG-00001)", schema: { type: string } }
+    NotificationId: { name: notificationId, in: path, required: true, schema: { type: string, format: uuid } }
+
+  responses:
+    BadRequest: { description: "Invalid input (`VALIDATION_ERROR`)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Unauthorized: { description: "No session (`UNAUTHORIZED`)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Forbidden: { description: "Role not allowed (`FORBIDDEN`)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    NotFound: { description: "Resource not found (`NOT_FOUND`)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    NoPublishedEdition: { description: "`NO_PUBLISHED_EDITION` or `INCONSISTENT_RISK_PROFILE`", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    RiskUnavailable: { description: "`RISK_UNAVAILABLE`: risk results not computed yet", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  schemas:
+    # ---------- Enums ----------
+    RiskLevel: { type: string, enum: [low, medium, high, critical] }
+    Role: { type: string, enum: [admin, planner, field, family, public], description: "`public` is the anonymous visitor, not a user role" }
+    HazardType: { type: string, enum: [flood, landslide, wildfire] }
+    Measure: { type: string, enum: [relocate, mitigate, monitor_control, communicate] }
+    Provenance:
+      type: string
+      enum: [synthetic_challenge, open_external, calculated, projected_scenario, notification_simulation]
+      description: Data origin; the UI shows it as a label.
+    IngestionStatus: { type: string, enum: [draft, in_review, published, replaced, rejected, failed] }
+    NotificationChannel: { type: string, enum: [sms, whatsapp, push] }
+    NotificationType: { type: string, enum: [zone_alert, household_message] }
+    NotificationStatus: { type: string, enum: [draft, approved, sent_simulated, failed] }
+    ErrorCode:
+      type: string
+      enum:
+        - VALIDATION_ERROR
+        - UNAUTHORIZED
+        - FORBIDDEN
+        - NOT_FOUND
+        - CONFLICT
+        - PIPELINE_FAILED
+        - JUSTIFICATION_REQUIRED
+        - NO_PUBLISHED_EDITION
+        - INCONSISTENT_RISK_PROFILE
+        - RISK_UNAVAILABLE
+        - INVITATION_EXPIRED
+        - CANNOT_DEACTIVATE_ADMIN
+        - FIELD_ZONE_NOT_ASSIGNED
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { $ref: '#/components/schemas/ErrorCode' }
+        message: { type: string, description: Human-readable message (Spanish). }
+        details: { type: object, additionalProperties: true }
+
+    # ---------- Session and config ----------
+    Session:
+      type: object
+      required: [id, email, role]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        zoneId: { type: string, nullable: true, description: Assigned zone (field role) }
+    Config:
+      type: object
+      required: [appMode]
+      properties:
+        appMode: { type: string, enum: [simulation, production] }
+        publishedIngestionId: { type: string, format: uuid, nullable: true }
+        methodId: { type: string, example: OFICIAL-1 }
+    Health:
+      type: object
+      required: [status]
+      properties: { status: { type: string, enum: [ok] } }
+
+    # ---------- Ingestions ----------
+    QualityReport:
+      type: object
+      properties:
+        summary:
+          type: object
+          properties:
+            propertiesReceived: { type: integer, example: 915 }
+            propertiesValid: { type: integer, example: 910 }
+            households: { type: integer, example: 1220 }
+            people: { type: integer, example: 4560 }
+            zones: { type: integer, example: 14 }
+            duplicates: { type: integer, example: 5 }
+            coordinatesCorrected: { type: integer, example: 3 }
+            neighborhoodsNormalized: { type: integer, example: 6 }
+            blanksHandled: { type: integer, example: 37 }
+            newConstructions2026: { type: integer, example: 41 }
+            newConstructions2026Unvisited: { type: integer, example: 30 }
+        steps:
+          type: array
+          items:
+            type: object
+            properties:
+              step: { type: integer }
+              name: { type: string }
+              rule: { type: string }
+              affected: { type: integer }
+              rowsAfter: { type: integer }
+              ids: { type: array, items: { type: string } }
+    Ingestion:
+      type: object
+      required: [id, status, createdBy, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/IngestionStatus' }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        rejectionReason: { type: string, nullable: true }
+        justification: { type: string, nullable: true }
+        report: { $ref: '#/components/schemas/QualityReport' }
+        error: { type: string, nullable: true, description: Pipeline error when status is `failed` }
+        mode: { type: string, enum: [simulation, production] }
+        severeIssues: { type: array, items: { type: string }, description: "Severe quality issues (Spanish text). In production they require a justification to publish." }
+        riskSummary:
+          type: object
+          allOf: [{ $ref: '#/components/schemas/IngestionRiskCounts' }]
+          nullable: true
+          description: Only in `listIngestions`. Risk already computed for this edition (preview or publish); null if never computed.
+    IngestionRiskCounts:
+      type: object
+      required: [methodId, propertyCount, propertiesByLevel]
+      properties:
+        methodId: { type: string, example: OFICIAL-1 }
+        propertyCount: { type: integer }
+        propertiesByLevel: { $ref: '#/components/schemas/LevelCounts' }
+    IngestionRiskPreview:
+      type: object
+      description: OFICIAL-1 result of an edition in review, before publishing (sample → 408/315/121/66).
+      required: [ingestionId, methodId, revision, propertyCount, propertiesByLevel, topProperties, published]
+      properties:
+        ingestionId: { type: string, format: uuid }
+        methodId: { type: string }
+        revision: { type: string }
+        propertyCount: { type: integer }
+        propertiesByLevel: { $ref: '#/components/schemas/LevelCounts' }
+        topProperties:
+          type: array
+          description: The 10 highest-ranked properties of the edition.
+          items:
+            type: object
+            required: [propertyId, rank, score, level]
+            properties:
+              propertyId: { type: string }
+              rank: { type: integer }
+              score: { type: number }
+              level: { $ref: '#/components/schemas/RiskLevel' }
+              zoneId: { type: string, nullable: true }
+              neighborhood: { type: string, nullable: true }
+        published:
+          type: object
+          nullable: true
+          description: Counts of the currently published edition, to compare before publishing.
+          required: [ingestionId, propertyCount, propertiesByLevel]
+          properties:
+            ingestionId: { type: string, format: uuid }
+            propertyCount: { type: integer }
+            propertiesByLevel: { $ref: '#/components/schemas/LevelCounts' }
+    IngestionErrors:
+      type: object
+      required: [records]
+      properties:
+        records:
+          type: array
+          items:
+            type: object
+            required: [id, table, problem]
+            properties:
+              id: { type: string }
+              table: { type: string, enum: [properties, households] }
+              problem: { type: string }
+              fields: { type: object, additionalProperties: { type: string } }
+    PublishRequest:
+      type: object
+      required: [confirm]
+      properties:
+        confirm: { type: boolean }
+        justification: { type: string }
+    RejectRequest:
+      type: object
+      required: [reason]
+      properties: { reason: { type: string } }
+    AdminKpis:
+      type: object
+      required: [quality, edition]
+      properties:
+        quality: { allOf: [{ $ref: '#/components/schemas/QualityReport' }], nullable: true }
+        edition:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string, format: uuid }
+            status: { $ref: '#/components/schemas/IngestionStatus' }
+            lastUploadAt: { type: string, format: date-time }
+            methodId: { type: string, nullable: true }
+        pending:
+          type: object
+          nullable: true
+          description: Ingestion in review awaiting accept or reject.
+          properties:
+            id: { type: string, format: uuid }
+            status: { $ref: '#/components/schemas/IngestionStatus' }
+            createdAt: { type: string, format: date-time }
+        propertiesByLevel: { allOf: [{ $ref: '#/components/schemas/LevelCounts' }], nullable: true }
+        imputedPct: { type: number, nullable: true }
+
+    # ---------- Risk ----------
+    RiskComponents:
+      type: object
+      description: "Formula components. SDD symbols: A = hazard, VF = physicalVulnerability, VS = socialVulnerability, E = exposure."
+      required: [hazard, physicalVulnerability, socialVulnerability, exposure]
+      properties:
+        hazard: { type: number }
+        physicalVulnerability: { type: number }
+        socialVulnerability: { type: number }
+        exposure: { type: number }
+    RiskResult:
+      type: object
+      required: [propertyId, score, level, rank, methodId, components, contributions, flags]
+      properties:
+        propertyId: { type: string }
+        score: { type: number, minimum: 0, maximum: 100 }
+        level: { $ref: '#/components/schemas/RiskLevel' }
+        rank: { type: integer }
+        methodId: { type: string, example: OFICIAL-1 }
+        components: { $ref: '#/components/schemas/RiskComponents' }
+        contributions:
+          type: array
+          items:
+            type: object
+            required: [variable, contribution]
+            properties: { variable: { type: string }, contribution: { type: number } }
+        flags: { type: array, items: { type: string } }
+    PointGeometry:
+      type: object
+      required: [type, coordinates]
+      properties:
+        type: { type: string, enum: [Point] }
+        coordinates: { type: array, items: { type: number }, minItems: 2, maxItems: 2 }
+    PropertyFeatureProps:
+      type: object
+      required: [propertyId, score, level, rank, zoneId, neighborhood, locality, hazardType, people, flags]
+      properties:
+        propertyId: { type: string }
+        score: { type: number, minimum: 0, maximum: 100 }
+        level: { $ref: '#/components/schemas/RiskLevel' }
+        rank: { type: integer }
+        zoneId: { type: string }
+        neighborhood: { type: string }
+        locality: { type: string }
+        hazardType: { $ref: '#/components/schemas/HazardType' }
+        people: { type: integer }
+        flags: { type: array, items: { type: string } }
+    PropertyCollection:
+      type: object
+      required: [type, features, provenance, methodId]
+      properties:
+        type: { type: string, enum: [FeatureCollection] }
+        features:
+          type: array
+          items:
+            type: object
+            required: [type, geometry, properties]
+            properties:
+              type: { type: string, enum: [Feature] }
+              geometry: { $ref: '#/components/schemas/PointGeometry' }
+              properties: { $ref: '#/components/schemas/PropertyFeatureProps' }
+        nextCursor: { type: string, nullable: true }
+        total: { type: integer }
+        methodId: { type: string }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+    PropertyDetail:
+      allOf:
+        - $ref: '#/components/schemas/RiskResult'
+        - type: object
+          required: [approxAddress, neighborhood, locality, zoneId, hazardType, people, variables]
+          properties:
+            approxAddress: { type: string }
+            neighborhood: { type: string }
+            locality: { type: string }
+            zoneId: { type: string }
+            hazardType: { $ref: '#/components/schemas/HazardType' }
+            people: { type: integer }
+            childrenUnder5: { type: integer }
+            olderAdults: { type: integer }
+            peopleWithDisability: { type: integer }
+            variables:
+              type: array
+              description: Input variables with their nature (observed, estimated or imputed). `name` is the source column name.
+              items:
+                type: object
+                required: [name, value, nature]
+                properties:
+                  name: { type: string }
+                  value: { type: string }
+                  nature: { type: string, enum: [observed, estimated, imputed] }
+    PropertySimulationRequest:
+      type: object
+      description: What-if without persistence; computed by the Risk Engine (never the browser).
+      properties:
+        factors:
+          type: object
+          description: "Hypothetical multipliers (0..1). exposure = 0 means relocation."
+          properties:
+            hazard: { type: number, minimum: 0, maximum: 1 }
+            physicalVulnerability: { type: number, minimum: 0, maximum: 1 }
+            socialVulnerability: { type: number, minimum: 0, maximum: 1 }
+            exposure: { type: number, minimum: 0, maximum: 1 }
+    PropertySimulationResult:
+      type: object
+      required: [label, scoreBefore, scoreAfter, levelBefore, levelAfter]
+      properties:
+        label: { type: string, enum: [simulated_scenario] }
+        scoreBefore: { type: number }
+        scoreAfter: { type: number }
+        levelBefore: { $ref: '#/components/schemas/RiskLevel' }
+        levelAfter: { $ref: '#/components/schemas/RiskLevel' }
+        componentsAfter: { $ref: '#/components/schemas/RiskComponents' }
+
+    # ---------- Zones and layers ----------
+    ZoneFeatureProps:
+      type: object
+      required: [zoneId, zoneName, hazardType, element]
+      properties:
+        zoneId: { type: string }
+        zoneName: { type: string }
+        hazardType: { $ref: '#/components/schemas/HazardType' }
+        locality: { type: string }
+        rainThresholdMmH: { type: number }
+        hazardLevel: { type: string, enum: [low, medium, high], nullable: true, description: "Source nivel_amenaza (baja/media/alta)" }
+        element: { type: string, enum: [zone, watercourse] }
+    ZoneCollection:
+      type: object
+      required: [type, features]
+      properties:
+        type: { type: string, enum: [FeatureCollection] }
+        features:
+          type: array
+          items:
+            type: object
+            required: [type, geometry, properties]
+            properties:
+              type: { type: string, enum: [Feature] }
+              geometry:
+                type: object
+                required: [type, coordinates]
+                properties:
+                  type: { type: string, enum: [Polygon, MultiPolygon, LineString] }
+                  coordinates: { type: array, items: {} }
+              properties: { $ref: '#/components/schemas/ZoneFeatureProps' }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+    PointLayer:
+      type: object
+      description: Context layer (rain stations or historical events) as points. Feature properties use camelCase English keys (see NAMING.md).
+      required: [type, features, provenance]
+      properties:
+        type: { type: string, enum: [FeatureCollection] }
+        features:
+          type: array
+          items:
+            type: object
+            required: [type, geometry, properties]
+            properties:
+              type: { type: string, enum: [Feature] }
+              geometry: { $ref: '#/components/schemas/PointGeometry' }
+              properties: { type: object, additionalProperties: true }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+    RainAlert:
+      type: object
+      required: [zoneId, zoneName, stationId, thresholdMmH, peakMmH, peakAt, exceedances, active, provenance]
+      properties:
+        zoneId: { type: string }
+        zoneName: { type: string }
+        stationId: { type: string }
+        thresholdMmH: { type: number }
+        peakMmH: { type: number }
+        peakAt: { type: string, description: Local date-time (America/Bogota) of the last exceedance }
+        exceedances: { type: integer }
+        active: { type: boolean }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+
+    # ---------- Indicators ----------
+    LevelCounts:
+      type: object
+      required: [low, medium, high, critical]
+      properties:
+        low: { type: integer }
+        medium: { type: integer }
+        high: { type: integer }
+        critical: { type: integer }
+    VulnerablePeople:
+      type: object
+      required: [childrenUnder5, olderAdults, peopleWithDisability]
+      properties:
+        childrenUnder5: { type: integer }
+        olderAdults: { type: integer }
+        peopleWithDisability: { type: integer }
+    Indicators:
+      type: object
+      required: [propertiesByLevel, peopleByLevel, vulnerableInCritical, provenance]
+      properties:
+        propertiesByLevel: { $ref: '#/components/schemas/LevelCounts' }
+        peopleByLevel: { $ref: '#/components/schemas/LevelCounts' }
+        vulnerableInCritical: { $ref: '#/components/schemas/VulnerablePeople' }
+        reductionTarget: { $ref: '#/components/schemas/ReductionTarget' }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+
+    # ---------- Plan (Intervention Engine) ----------
+    RiskFactors:
+      type: object
+      description: "Editable plan assumptions (multipliers in [0,1]); SDD symbols A and VF."
+      properties:
+        hazard: { type: number, minimum: 0, maximum: 1, example: 0.6 }
+        physicalVulnerability: { type: number, minimum: 0, maximum: 1, example: 0.5 }
+    ReductionTarget:
+      type: object
+      description: Reduction target of the plan (projected result, not a measurement).
+      required: [criticalBefore, criticalAfter, criticalMitigated, criticalRelocated, criticalLowered, criticalPeopleLowered, propertiesLowered, peopleLowered, vulnerableCriticalBefore, vulnerableCriticalAfter]
+      properties:
+        criticalBefore: { type: integer }
+        criticalAfter: { type: integer }
+        criticalMitigated: { type: integer, description: Critical properties whose main measure is works on site (R2). }
+        criticalRelocated: { type: integer, description: Critical properties whose main measure is relocation (R1). criticalMitigated + criticalRelocated = criticalBefore. }
+        criticalLowered: { type: integer, description: Critical properties that leave the critical level. }
+        criticalPeopleLowered: { type: integer, description: Residents of properties that leave the critical level. }
+        propertiesLowered: { type: integer, description: Properties that drop at least one level. }
+        peopleLowered: { type: integer, description: Residents of properties that drop from any initial risk level. }
+        propertiesLoweredByMitigation: { type: integer }
+        propertiesLoweredByRelocation: { type: integer }
+        criticalPeopleBefore: { type: integer }
+        criticalPeopleAfter: { type: integer }
+        vulnerableCriticalBefore: { $ref: '#/components/schemas/VulnerablePeople' }
+        vulnerableCriticalAfter: { $ref: '#/components/schemas/VulnerablePeople' }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+    SensitivityScenario:
+      type: object
+      required: [label, factors, criticalAfter, criticalMitigated, criticalRelocated, propertiesLowered, peopleLowered]
+      properties:
+        label: { type: string, enum: [optimistic, base, conservative] }
+        factors: { $ref: '#/components/schemas/RiskFactors' }
+        criticalAfter: { type: integer }
+        criticalMitigated: { type: integer, description: Measures are decided again with this scenario's factors. }
+        criticalRelocated: { type: integer }
+        propertiesLowered: { type: integer }
+        peopleLowered: { type: integer }
+    AppliedRule:
+      type: object
+      required: [id, measure, description, propertyCount, peopleCount]
+      properties:
+        id: { type: string, example: R1 }
+        measure: { $ref: '#/components/schemas/Measure' }
+        description: { type: string }
+        propertyCount: { type: integer, description: Number of properties the rule applies to. }
+        peopleCount: { type: integer }
+    CostLine:
+      type: object
+      required: [item, quantity, unit, unitCostCop, subtotalCop]
+      properties:
+        item: { type: string }
+        quantity: { type: number, nullable: true }
+        unit: { type: string }
+        unitCostCop: { type: number, nullable: true }
+        subtotalCop: { type: number, nullable: true }
+        note: { type: string }
+    ZoneCost:
+      type: object
+      required: [knownTotalCop, complete, lines, note]
+      properties:
+        knownTotalCop: { type: number }
+        complete: { type: boolean }
+        lines: { type: array, items: { $ref: '#/components/schemas/CostLine' } }
+        note: { type: string }
+    PlanZone:
+      type: object
+      required: [zoneId, priority, priorityIndex, measure, rule, propertyCount, peopleCount]
+      properties:
+        zoneId: { type: string }
+        zoneName: { type: string }
+        hazardType: { $ref: '#/components/schemas/HazardType' }
+        priority: { type: integer }
+        priorityIndex: { type: number }
+        measure: { $ref: '#/components/schemas/Measure' }
+        rule: { type: string, description: Cited rule text for the zone's main measure. }
+        rules: { type: array, items: { $ref: '#/components/schemas/AppliedRule' } }
+        propertyCount: { type: integer, description: Number of properties in the plan for this zone. }
+        peopleCount: { type: integer }
+        highCriticalProperties: { type: integer }
+        highCriticalShare: { type: number }
+        target: { $ref: '#/components/schemas/ReductionTarget' }
+        sensitivity: { type: array, items: { $ref: '#/components/schemas/SensitivityScenario' } }
+        cost: { type: object, nullable: true, allOf: [{ $ref: '#/components/schemas/ZoneCost' }] }
+        reachableHouseholds: { type: integer, description: "Households reachable by communication (accepts notifications)." }
+        technicalVisits: { type: integer }
+        interventionComparison:
+          type: object
+          description: Alternative scenarios over the same baseline critical properties in this zone. These are projections, separate from the recommended plan.
+          required: [criticalProperties, mitigate, relocate]
+          properties:
+            criticalProperties: { type: integer, minimum: 0 }
+            mitigate:
+              description: Applies the mitigation factors only where the plan rules consider on-site mitigation feasible.
+              allOf: [{ $ref: '#/components/schemas/InterventionScenario' }]
+            relocate:
+              description: Assumes all baseline critical properties are relocated. Physical risk at the original sites persists.
+              allOf: [{ $ref: '#/components/schemas/InterventionScenario' }]
+    InterventionScenario:
+      type: object
+      required: [propertiesTreated, peopleProtected, criticalLowered, cost]
+      properties:
+        propertiesTreated: { type: integer, minimum: 0 }
+        peopleProtected: { type: integer, minimum: 0, description: People in properties projected to leave the critical level. }
+        criticalLowered: { type: integer, minimum: 0, description: Properties projected to leave the critical level. }
+        cost: { type: object, nullable: true, allOf: [{ $ref: '#/components/schemas/ZoneCost' }] }
+    PlanProperty:
+      type: object
+      required: [propertyId, order, mainMeasure, measures, rules, scoreBefore, levelBefore, scoreAfter, levelAfter, levelDrops, physicalRiskPersists, people]
+      properties:
+        propertyId: { type: string }
+        order: { type: integer }
+        mainMeasure: { $ref: '#/components/schemas/Measure' }
+        measures: { type: array, items: { $ref: '#/components/schemas/Measure' } }
+        rules: { type: array, items: { type: string } }
+        scoreBefore: { type: number }
+        levelBefore: { $ref: '#/components/schemas/RiskLevel' }
+        scoreAfter: { type: number }
+        levelAfter: { $ref: '#/components/schemas/RiskLevel' }
+        levelDrops: { type: boolean }
+        physicalRiskPersists: { type: boolean, description: Relocation lowers exposure only; the original site keeps its physical risk. }
+        people: { type: integer }
+    PlanZoneDetail:
+      allOf:
+        - $ref: '#/components/schemas/PlanZone'
+        - type: object
+          required: [details]
+          properties:
+            details: { type: array, items: { $ref: '#/components/schemas/PlanProperty' } }
+    PlanSummary:
+      type: object
+      required: [zoneCount, propertyCount, peopleCount, target]
+      properties:
+        zoneCount: { type: integer }
+        propertyCount: { type: integer }
+        peopleCount: { type: integer }
+        target: { $ref: '#/components/schemas/ReductionTarget' }
+        sensitivity: { type: array, items: { $ref: '#/components/schemas/SensitivityScenario' } }
+        cost: { type: object, nullable: true, allOf: [{ $ref: '#/components/schemas/ZoneCost' }] }
+        assumptions: { $ref: '#/components/schemas/PlanAssumptions' }
+    PlanAssumptions:
+      type: object
+      properties:
+        factors: { $ref: '#/components/schemas/RiskFactors' }
+        relocationThresholds:
+          type: object
+          properties:
+            maxWatercourseDistanceM: { type: number }
+            minSlopePct: { type: number }
+            maxVegetationDistanceM: { type: number }
+            minPreviousEvents: { type: integer, deprecated: true, description: Historical field. Event count alone no longer triggers relocation. }
+        mitigateMinShare: { type: number }
+        note: { type: string }
+    PlanSimulationRequest:
+      type: object
+      properties:
+        zoneIds: { type: array, items: { type: string }, description: Limits plan and target to these zones (priority is still computed across all). }
+        factors: { $ref: '#/components/schemas/RiskFactors' }
+        workQuantities:
+          type: object
+          description: Works quantities the data does not include, by zoneId.
+          additionalProperties:
+            type: object
+            properties:
+              linearMeters: { type: number, minimum: 0 }
+              hectares: { type: number, minimum: 0 }
+    PlanSimulationResult:
+      type: object
+      description: Recomputed plan; not persisted.
+      required: [label, planId, ingestionId, methodId, zones, summary]
+      properties:
+        label: { type: string, enum: [hypothetical_simulation] }
+        planId: { type: string, example: PLAN-1 }
+        ingestionId: { type: string, format: uuid }
+        methodId: { type: string }
+        assumptions: { $ref: '#/components/schemas/PlanAssumptions' }
+        zones: { type: array, items: { $ref: '#/components/schemas/PlanZone' } }
+        summary: { $ref: '#/components/schemas/PlanSummary' }
+        levelCountsBefore: { $ref: '#/components/schemas/LevelCounts' }
+        levelCountsAfter: { $ref: '#/components/schemas/LevelCounts' }
+        changes:
+          type: array
+          items:
+            type: object
+            required: [propertyId, levelBefore, levelAfter]
+            properties:
+              propertyId: { type: string }
+              levelBefore: { $ref: '#/components/schemas/RiskLevel' }
+              levelAfter: { $ref: '#/components/schemas/RiskLevel' }
+
+    # ---------- Public ----------
+    PublicAggregates:
+      type: object
+      required: [territorialLevel, units, provenance]
+      description: No propertyId nor household data; cells with fewer than 5 properties are grouped.
+      properties:
+        territorialLevel: { type: string, enum: [zone, neighborhood] }
+        units:
+          type: array
+          items:
+            type: object
+            required: [code, name, level, propertyCount, geometry]
+            properties:
+              code: { type: string }
+              name: { type: string }
+              level: { $ref: '#/components/schemas/RiskLevel' }
+              propertyCount: { type: integer, description: Approximate property count using cross-tab cells rounded to multiples of five. }
+              recommendations: { type: array, items: { type: string } }
+              activeAlert: { type: boolean }
+              geometry: { type: object, nullable: true, additionalProperties: true, description: GeoJSON Polygon/MultiPolygon when a unit has public geometry }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+
+    # ---------- Users, field, family ----------
+    # ---------- Sessions (Redis-backed, Better Auth) ----------
+    DeviceSession:
+      type: object
+      description: An active login (device). The session token is never returned.
+      required: [id, createdAt, updatedAt, expiresAt, ipAddress, userAgent]
+      properties:
+        id: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time, description: Last activity (rolling refresh every 15 min) }
+        expiresAt: { type: string, format: date-time }
+        ipAddress: { type: string, nullable: true }
+        userAgent: { type: string, nullable: true }
+    MyDeviceSession:
+      allOf:
+        - $ref: '#/components/schemas/DeviceSession'
+        - type: object
+          required: [current]
+          properties:
+            current: { type: boolean, description: The session that made this request }
+    AdminDeviceSession:
+      allOf:
+        - $ref: '#/components/schemas/DeviceSession'
+        - type: object
+          required: [user]
+          properties:
+            user:
+              type: object
+              required: [id, email, name, role]
+              properties:
+                id: { type: string }
+                email: { type: string }
+                name: { type: string, nullable: true }
+                role: { type: string, nullable: true }
+    User:
+      type: object
+      required: [id, email, role, active]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        name: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        zoneId: { type: string, nullable: true }
+        active: { type: boolean }
+    NewUser:
+      type: object
+      required: [email, role]
+      properties:
+        email: { type: string }
+        name: { type: string }
+        role: { type: string, enum: [admin, planner, field] }
+        password: { type: string, format: password, minLength: 10, maxLength: 128 }
+    ZoneAssignment:
+      type: object
+      required: [zoneId]
+      properties: { zoneId: { type: string } }
+    Visit:
+      type: object
+      required: [id, propertyId, status, priority, reason]
+      properties:
+        id: { type: string }
+        propertyId: { type: string }
+        status: { type: string, enum: [pending, done] }
+        priority: { type: integer }
+        reason: { type: string }
+        level: { $ref: '#/components/schemas/RiskLevel' }
+        neighborhood: { type: string }
+        approxAddress: { type: string }
+        lon: { type: number, description: Property coordinates. }
+        lat: { type: number, description: Property coordinates. }
+        zoneId: { type: string }
+        visitedAt: { type: string, format: date-time, description: Only `done` visits. }
+        visitedBy: { type: string, description: User id of the field officer. }
+        notes: { type: string }
+        observedStructuralState: { $ref: '#/components/schemas/StructuralState' }
+        capturedLat: { type: number, description: Position captured by the device. }
+        capturedLon: { type: number }
+        accuracyM: { type: number, description: GPS accuracy reported by the device (m). }
+        distanceToPropertyM: { type: integer, description: Distance between the captured position and the property. }
+        locationMismatch: { type: boolean, description: "Farther than 150 m plus the GPS accuracy (capped at 100 m)." }
+        photoIds: { type: array, items: { type: string, format: uuid } }
+    StructuralState: { type: string, enum: [good, fair, poor, unknown] }
+    NewVisit:
+      type: object
+      description: The visit is recorded with the device position; the property must be in the field user's zone.
+      required: [propertyId, lat, lon]
+      properties:
+        propertyId: { type: string }
+        notes: { type: string, maxLength: 2000 }
+        observedStructuralState: { $ref: '#/components/schemas/StructuralState' }
+        lat: { type: number, minimum: -90, maximum: 90 }
+        lon: { type: number, minimum: -180, maximum: 180 }
+        accuracyM: { type: number, minimum: 0 }
+        visitedAt: { type: string, format: date-time, description: "Defaults to now; at most 7 days old (offline sync)." }
+    InvitationStatus: { type: string, enum: [active, used, expired, revoked] }
+    Invitation:
+      type: object
+      required: [id, householdId, propertyId, url, qrSvg, expiresAt]
+      description: A family invitation card. The QR encodes only `url` (opaque one-time token in the fragment, no personal data).
+      properties:
+        id: { type: string, format: uuid, description: Stable id for tracking and revoking; never the token. }
+        householdId: { type: string }
+        propertyId: { type: string }
+        neighborhood: { type: string, nullable: true }
+        approxAddress: { type: string, nullable: true }
+        url: { type: string, description: Shown only once; only the token hash is stored. }
+        qrSvg: { type: string }
+        expiresAt: { type: string, format: date-time }
+    InvitationRecord:
+      type: object
+      required: [id, status, createdAt, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/InvitationStatus' }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        usedAt: { type: string, format: date-time, nullable: true }
+        revokedAt: { type: string, format: date-time, nullable: true }
+        createdBy: { type: string }
+    ZoneInvitationItem:
+      type: object
+      required: [householdId, propertyId, invitation]
+      properties:
+        householdId: { type: string }
+        propertyId: { type: string }
+        neighborhood: { type: string, nullable: true }
+        approxAddress: { type: string, nullable: true }
+        invitation:
+          nullable: true
+          description: Latest invitation of the household, `null` when none was ever generated.
+          type: object
+          required: [id, status, createdAt, expiresAt]
+          properties:
+            id: { type: string, format: uuid }
+            status: { $ref: '#/components/schemas/InvitationStatus' }
+            createdAt: { type: string, format: date-time }
+            expiresAt: { type: string, format: date-time }
+            usedAt: { type: string, format: date-time, nullable: true }
+    ZoneInvitations:
+      type: object
+      required: [zoneId, summary, items]
+      properties:
+        zoneId: { type: string }
+        summary:
+          type: object
+          required: [none, active, used, expired, revoked]
+          properties:
+            none: { type: integer }
+            active: { type: integer }
+            used: { type: integer }
+            expired: { type: integer }
+            revoked: { type: integer }
+        items: { type: array, items: { $ref: '#/components/schemas/ZoneInvitationItem' } }
+    InvitationBatchRequest:
+      type: object
+      required: [householdIds]
+      properties:
+        householdIds: { type: array, minItems: 1, maxItems: 100, items: { type: string } }
+    InvitationBatch:
+      type: object
+      required: [zoneId, cards]
+      properties:
+        zoneId: { type: string }
+        cards: { type: array, items: { $ref: '#/components/schemas/Invitation' } }
+    InvitationTokenStatus:
+      type: object
+      required: [valid]
+      description: Pre-check for the QR landing. Carries no personal data.
+      properties:
+        valid: { type: boolean }
+        neighborhood: { type: string, nullable: true }
+        expiresAt: { type: string, format: date-time }
+    FamilySignupRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string }
+        password: { type: string, format: password }
+        name: { type: string }
+    FamilyProfile:
+      type: object
+      description: Authenticated household view; no technical score nor other households' data.
+      required: [level, whatToDo, neighborhood, zoneName, hazardType, consents, provenance]
+      properties:
+        level: { $ref: '#/components/schemas/RiskLevel' }
+        whatToDo: { type: array, items: { type: string } }
+        neighborhood: { type: string }
+        zoneName: { type: string }
+        hazardType: { $ref: '#/components/schemas/HazardType' }
+        acceptsNotifications: { type: boolean, description: True if any channel is accepted. }
+        consents:
+          type: array
+          items:
+            type: object
+            required: [channel, accepted]
+            properties:
+              channel: { $ref: '#/components/schemas/ConsentChannel' }
+              accepted: { type: boolean }
+        updatedAt: { type: string, format: date-time }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+    ConsentRequest:
+      type: object
+      required: [channel, accepted]
+      properties:
+        channel: { $ref: '#/components/schemas/ConsentChannel' }
+        accepted: { type: boolean }
+    FamilyPhoneStatus:
+      type: object
+      required: [mode, phone, pending]
+      properties:
+        mode: { type: string, enum: [simulation, live], description: "simulation: no Twilio credentials, codes are shown on screen (demo)" }
+        channels:
+          type: array
+          description: Channels that can deliver the verification code right now (both in simulation). Missing on older servers.
+          items: { type: string, enum: [sms, whatsapp] }
+        phone:
+          nullable: true
+          type: object
+          required: [masked, verifiedAt]
+          properties:
+            masked: { type: string, example: '+57 *** *** 4567', description: The full number is never returned. }
+            verifiedAt: { type: string, format: date-time }
+        pending:
+          nullable: true
+          type: object
+          required: [masked, expiresAt]
+          properties:
+            masked: { type: string }
+            expiresAt: { type: string, format: date-time }
+    PhoneCodeRequest:
+      type: object
+      required: [phone]
+      properties:
+        phone: { type: string, example: '300 123 4567', description: Colombian mobile number (+57 optional). }
+        channel: { type: string, enum: [sms, whatsapp], default: sms, description: How the one-time code is delivered. }
+    PhoneCodeSent:
+      type: object
+      required: [masked, expiresAt, mode]
+      properties:
+        masked: { type: string }
+        expiresAt: { type: string, format: date-time }
+        mode: { type: string, enum: [simulation, live] }
+        demoCode: { type: string, description: Only in simulation mode (nothing was sent). Never present with real delivery. }
+    PhoneCodeConfirm:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string, pattern: '^[0-9]{6}$' }
+
+    # ---------- Notifications ----------
+    NewNotification:
+      type: object
+      required: [zoneId, channel, type]
+      properties:
+        zoneId: { type: string }
+        channel: { $ref: '#/components/schemas/NotificationChannel' }
+        type: { $ref: '#/components/schemas/NotificationType' }
+    Notification:
+      type: object
+      description: Always with provenance notification_simulation in simulation mode (SimulationProvider).
+      required: [id, zoneId, zoneName, channel, type, message, status, householdsTotal, householdsEligible, createdAt, provenance]
+      properties:
+        id: { type: string, format: uuid }
+        zoneId: { type: string }
+        zoneName: { type: string }
+        channel: { $ref: '#/components/schemas/NotificationChannel' }
+        type: { $ref: '#/components/schemas/NotificationType' }
+        message: { type: string, description: Deterministic template generated by the backend (Spanish text). }
+        status: { $ref: '#/components/schemas/NotificationStatus' }
+        householdsTotal: { type: integer }
+        householdsEligible: { type: integer, description: Households that accept notifications on this channel. }
+        createdAt: { type: string, format: date-time }
+        approvedAt: { type: string, format: date-time, nullable: true }
+        provenance: { $ref: '#/components/schemas/Provenance' }
+
+    # ---------- Audit log ----------
+    AuditOutcome: { type: string, enum: [success, failure] }
+    AuditLogItem:
+      type: object
+      description: One staff action. Never stores request bodies, passwords, contacts or free text.
+      required: [id, actorId, action, createdAt]
+      properties:
+        id: { type: integer }
+        actorId: { type: string }
+        actorEmail: { type: string, nullable: true }
+        actorRole: { type: string, nullable: true }
+        action: { type: string, example: ingestions.publish }
+        entityType: { type: string, nullable: true, example: ingestion }
+        entityId: { type: string, nullable: true }
+        ingestionId: { type: string, format: uuid, nullable: true }
+        outcome: { type: string, enum: [success, failure], nullable: true }
+        details: { type: object, nullable: true, additionalProperties: true, description: "method, route, params, queryKeys, status, durationMs" }
+        createdAt: { type: string, format: date-time }
+    AuditLogPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/AuditLogItem' } }
+        nextCursor: { type: integer, nullable: true, description: Pass as `before` to get the next page. }
+
+    # ---------- Field ----------
+    FieldAssignment:
+      type: object
+      required: [id, email, role, zoneId]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [field] }
+        zoneId: { type: string }
+    FieldUser:
+      type: object
+      required: [id, email, zoneId]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        name: { type: string, nullable: true }
+        zoneId: { type: string, nullable: true }
+    MyFieldAssignment:
+      type: object
+      required: [zoneId]
+      properties: { zoneId: { type: string, nullable: true } }
+    VisitPhoto:
+      type: object
+      required: [id, visitId, mimeType, sizeBytes]
+      properties:
+        id: { type: string, format: uuid }
+        visitId: { type: string, format: uuid }
+        mimeType: { type: string, enum: [image/jpeg, image/png, image/webp] }
+        sizeBytes: { type: integer }
+    VisitDeactivation:
+      type: object
+      required: [id, deactivated]
+      properties:
+        id: { type: string, format: uuid }
+        deactivated: { type: boolean, enum: [true] }
+
+    # ---------- Consent (Ley 1581 de 2012) ----------
+    FamilyPushStatus:
+      type: object
+      required: [mode, publicKey, enabled, devices]
+      properties:
+        mode: { type: string, enum: [live, simulation] }
+        publicKey: { type: string, nullable: true }
+        enabled: { type: boolean }
+        devices: { type: integer, minimum: 0 }
+    FamilyPushSubscribeRequest:
+      type: object
+      properties:
+        simulated: { type: boolean }
+        subscription:
+          type: object
+          required: [endpoint, keys]
+          properties:
+            endpoint: { type: string }
+            keys:
+              type: object
+              required: [p256dh, auth]
+              properties: { p256dh: { type: string }, auth: { type: string } }
+    FamilyPushResult:
+      type: object
+      required: [enabled, devices]
+      properties: { enabled: { type: boolean }, devices: { type: integer, minimum: 0 } }
+    FamilyPushTestResult:
+      type: object
+      required: [sent, simulated, notification]
+      properties:
+        sent: { type: integer }
+        simulated: { type: boolean }
+        notification:
+          type: object
+          required: [title, body, url]
+          properties: { title: { type: string }, body: { type: string }, url: { type: string } }
+    ConsentChannel: { type: string, enum: [sms, whatsapp, email, push] }
+    ConsentBasis:
+      type: string
+      enum: [explicit, imported, revoked, outdated_policy, no_consent, household_not_found]
+      description: |
+        explicit: recorded with the current privacy notice. imported: the published edition's authorization on the
+        preferred channel (SMS/WhatsApp only; blocked when CONSENT_STRICT=true). revoked: latest record is a refusal.
+        outdated_policy: granted under an older notice (blocked when CONSENT_STRICT=true).
+    ConsentPolicy:
+      type: object
+      required: [version, purpose, text, textSha256, effectiveFrom]
+      properties:
+        version: { type: string, example: 2026-12-v1 }
+        purpose: { type: string, example: risk_notifications }
+        text: { type: string, description: Privacy notice shown before asking for consent (Spanish). }
+        textSha256: { type: string }
+        effectiveFrom: { type: string, format: date-time }
+    ConsentRecordRequest:
+      type: object
+      required: [householdId, channel, accepted, policyVersion]
+      properties:
+        householdId: { type: string }
+        channel: { $ref: '#/components/schemas/ConsentChannel' }
+        accepted: { type: boolean, description: false records a refusal or revocation. }
+        policyVersion: { type: string, description: Must be the current notice version (proves it was shown). }
+        visitId: { type: string, format: uuid }
+    ConsentRecord:
+      type: object
+      required: [id, householdId, channel, accepted, policyVersion, source, recordedAt]
+      properties:
+        id: { type: integer }
+        householdId: { type: string }
+        channel: { $ref: '#/components/schemas/ConsentChannel' }
+        accepted: { type: boolean }
+        policyVersion: { type: string }
+        source: { type: string, enum: [field_visit] }
+        recordedAt: { type: string, format: date-time }
+    ConsentDecision:
+      type: object
+      required: [householdId, channel, allowed, basis, policyVersion, decidedAt]
+      properties:
+        householdId: { type: string }
+        channel: { $ref: '#/components/schemas/ConsentChannel' }
+        allowed: { type: boolean }
+        basis: { $ref: '#/components/schemas/ConsentBasis' }
+        policyVersion: { type: string, nullable: true }
+        decidedAt: { type: string, format: date-time, nullable: true }
+    ConsentCheckRequest:
+      type: object
+      description: Either `items` (1 to 1000) or `zoneId` + `channel`.
+      properties:
+        items:
+          type: array
+          maxItems: 1000
+          items:
+            type: object
+            required: [householdId, channel]
+            properties:
+              householdId: { type: string }
+              channel: { $ref: '#/components/schemas/ConsentChannel' }
+        zoneId: { type: string }
+        channel: { $ref: '#/components/schemas/ConsentChannel' }
+    ConsentCheckResult:
+      type: object
+      description: "`decisions` always; the zone fields only when the request used `zoneId`."
+      required: [decisions]
+      properties:
+        decisions: { type: array, items: { $ref: '#/components/schemas/ConsentDecision' } }
+        zoneId: { type: string }
+        channel: { $ref: '#/components/schemas/ConsentChannel' }
+        strict: { type: boolean }
+        householdsTotal: { type: integer }
+        householdsAllowed: { type: integer }
+        byBasis: { type: object, additionalProperties: { type: integer } }
+    PropertyHouseholdConsent:
+      type: object
+      description: Pseudonymous household id and its current decision per channel (no names or contacts).
+      required: [householdId, people, current]
+      properties:
+        householdId: { type: string }
+        people: { type: integer, nullable: true }
+        current: { type: array, items: { $ref: '#/components/schemas/ConsentDecision' } }
+    HouseholdConsentHistory:
+      type: object
+      required: [householdId, current, records]
+      properties:
+        householdId: { type: string }
+        current: { type: array, items: { $ref: '#/components/schemas/ConsentDecision' } }
+        records:
+          type: array
+          items:
+            type: object
+            required: [id, channel, accepted, source, recordedAt]
+            properties:
+              id: { type: integer }
+              channel: { $ref: '#/components/schemas/ConsentChannel' }
+              accepted: { type: boolean }
+              policyVersion: { type: string, nullable: true }
+              source: { type: string, enum: [family_portal, field_visit, imported] }
+              capturedBy: { type: string, nullable: true }
+              visitId: { type: string, format: uuid, nullable: true }
+              recordedAt: { type: string, format: date-time }
+
+paths:
+  # ---------- System ----------
+  /health:
+    get:
+      tags: [system]
+      operationId: getHealth
+      security: []
+      summary: Liveness check
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } } }
+  /config:
+    get:
+      tags: [system]
+      operationId: getConfig
+      security: []
+      summary: Public app configuration (simulation/production mode, current method)
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Config' } } } } }
+  /me:
+    get:
+      tags: [users]
+      operationId: getCurrentSession
+      summary: Current session (any authenticated user)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ---------- Ingestions ----------
+  /ingestions:
+    post:
+      tags: [ingestions]
+      operationId: createIngestion
+      x-roles: [admin]
+      summary: Upload inmuebles.csv, hogares.csv and zonas_amenaza.geojson; runs the Python pipeline
+      description: Source file names and columns stay in Spanish (challenge input data); see NAMING.md.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [properties, households, zones]
+              properties:
+                properties: { type: string, format: binary, description: inmuebles.csv }
+                households: { type: string, format: binary, description: hogares.csv }
+                zones: { type: string, format: binary, description: zonas_amenaza.geojson }
+      responses:
+        '202': { description: Ingestion created (in_review), content: { application/json: { schema: { $ref: '#/components/schemas/Ingestion' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { description: "`PIPELINE_FAILED`", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      tags: [ingestions]
+      operationId: listIngestions
+      x-roles: [admin]
+      summary: List ingestions
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Ingestion' } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /ingestions/{ingestionId}:
+    get:
+      tags: [ingestions]
+      operationId: getIngestion
+      x-roles: [admin]
+      summary: Status and quality report (totals)
+      parameters: [{ $ref: '#/components/parameters/IngestionId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Ingestion' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [ingestions]
+      operationId: deleteIngestion
+      x-roles: [admin]
+      summary: Discard an edition from the history (soft delete, D-030)
+      description: |
+        Sets `deleted_at` on the edition and on all its rows (properties, households, zones, risk results). Nothing is
+        physically deleted. The published edition cannot be discarded: restore another edition first. Audited as `ingestion.deleted`.
+      parameters: [{ $ref: '#/components/parameters/IngestionId' }]
+      responses:
+        '204': { description: Discarded }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: "`CONFLICT`: the edition is published", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /ingestions/{ingestionId}/risk-preview:
+    post:
+      tags: [ingestions]
+      operationId: previewIngestionRisk
+      x-roles: [admin]
+      summary: Compute OFICIAL-1 for an edition in review and compare it with the published one (before publishing)
+      description: |
+        Idempotent: the result is stored for the edition, so publishing it later reuses the same computation.
+        Other roles keep seeing the published edition. Audited as `risk.previewed`.
+      parameters: [{ $ref: '#/components/parameters/IngestionId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/IngestionRiskPreview' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: "`CONFLICT`: the edition is not in review", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { $ref: '#/components/responses/RiskUnavailable' }
+  /ingestions/{ingestionId}/errors:
+    get:
+      tags: [ingestions]
+      operationId: getIngestionErrors
+      x-roles: [admin]
+      summary: Records with errors (flagged properties and households, minimal fields)
+      parameters: [{ $ref: '#/components/parameters/IngestionId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/IngestionErrors' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /ingestions/{ingestionId}/publish:
+    post:
+      tags: [ingestions]
+      operationId: publishIngestion
+      x-roles: [admin]
+      summary: Publish the edition (replaces the current one). Never blocked.
+      description: |
+        Simulation: `confirm=true` is enough (modal «¿Desea reemplazar los datos existentes?»).
+        Production: `justification` is required if the report has severe issues; it is audited and the previous edition is kept so it can be restored.
+      parameters: [{ $ref: '#/components/parameters/IngestionId' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PublishRequest' } } } }
+      responses:
+        '200': { description: Edition published, content: { application/json: { schema: { $ref: '#/components/schemas/Ingestion' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: "`JUSTIFICATION_REQUIRED` (production mode)", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /ingestions/{ingestionId}/reject:
+    post:
+      tags: [ingestions]
+      operationId: rejectIngestion
+      x-roles: [admin]
+      summary: Reject the edition with a reason
+      parameters: [{ $ref: '#/components/parameters/IngestionId' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RejectRequest' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Ingestion' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /ingestions/{ingestionId}/restore:
+    post:
+      tags: [ingestions]
+      operationId: restoreIngestion
+      x-roles: [admin]
+      summary: Restore a replaced edition as the published one (audited)
+      parameters: [{ $ref: '#/components/parameters/IngestionId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Ingestion' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: "`CONFLICT`: the edition is not in a restorable status", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /admin/kpis:
+    get:
+      tags: [ingestions]
+      operationId: getAdminKpis
+      x-roles: [admin]
+      summary: Admin dashboard (quality, risk, operation, platform, notifications)
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminKpis' } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+
+  # ---------- Risk ----------
+  /properties:
+    get:
+      tags: [risk]
+      operationId: listProperties
+      x-roles: [admin, planner, field]
+      summary: Properties as GeoJSON with score and level; filters
+      parameters:
+        - { name: locality, in: query, schema: { type: string } }
+        - { name: neighborhood, in: query, schema: { type: string } }
+        - { name: zoneId, in: query, schema: { type: string } }
+        - { name: hazardType, in: query, schema: { $ref: '#/components/schemas/HazardType' } }
+        - { name: level, in: query, schema: { $ref: '#/components/schemas/RiskLevel' } }
+        - { name: limit, in: query, schema: { type: integer, default: 100, minimum: 1, maximum: 1000 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '200': { description: "GeoJSON FeatureCollection (WGS84) with `nextCursor`; the field role only gets its assigned zone", content: { application/json: { schema: { $ref: '#/components/schemas/PropertyCollection' } } } }
+        '503': { $ref: '#/components/responses/RiskUnavailable' }
+  /properties/{propertyId}:
+    get:
+      tags: [risk]
+      operationId: getProperty
+      x-roles: [admin, planner, field]
+      summary: Property detail with per-variable explanation and flags
+      parameters: [{ $ref: '#/components/parameters/PropertyId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PropertyDetail' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /properties/{propertyId}/simulation:
+    post:
+      tags: [risk]
+      operationId: simulateProperty
+      x-roles: [admin, planner]
+      summary: What-if for one property, not persisted (UX doc 28); computed by the Risk Engine
+      parameters: [{ $ref: '#/components/parameters/PropertyId' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PropertySimulationRequest' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PropertySimulationResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /results.csv:
+    get:
+      tags: [risk]
+      operationId: downloadRiskResultsCsv
+      x-roles: [admin, planner]
+      summary: Deliverable 2 results file
+      description: "The CSV header keeps the official challenge format: `id_inmueble,puntaje,nivel,posicion` (deliverable data, not code)."
+      responses: { '200': { description: CSV file, content: { text/csv: { schema: { type: string } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+
+  # ---------- Zones, layers, alerts ----------
+  /zones:
+    get:
+      tags: [plan]
+      operationId: listZones
+      x-roles: [admin, planner, field]
+      summary: Zones and watercourses as GeoJSON with rain threshold
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ZoneCollection' } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /layers/rain-stations:
+    get:
+      tags: [alerts]
+      operationId: getRainStationsLayer
+      x-roles: [admin, planner, field]
+      summary: Rain gauge stations as points
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PointLayer' } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /layers/historical-events:
+    get:
+      tags: [alerts]
+      operationId: getHistoricalEventsLayer
+      x-roles: [admin, planner, field]
+      summary: Historical events as points
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PointLayer' } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /alerts:
+    get:
+      tags: [alerts]
+      operationId: listRainAlerts
+      x-roles: [admin, planner]
+      summary: Rain alerts (station hourly rain vs. zone threshold)
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/RainAlert' } } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+
+  # ---------- Plan ----------
+  /plan:
+    get:
+      tags: [plan]
+      operationId: listPlanZones
+      x-roles: [admin, planner, field]
+      summary: Plan by zone ordered by priority (without per-property detail)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/PlanZone' } } } } }
+        '409': { $ref: '#/components/responses/NoPublishedEdition' }
+        '503': { $ref: '#/components/responses/RiskUnavailable' }
+  /plan/summary:
+    get:
+      tags: [plan]
+      operationId: getPlanSummary
+      x-roles: [admin, planner, field]
+      summary: Global target (properties/people, vulnerable in critical before/after), sensitivity, assumptions, total cost
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PlanSummary' } } } }
+        '409': { $ref: '#/components/responses/NoPublishedEdition' }
+        '503': { $ref: '#/components/responses/RiskUnavailable' }
+  /plan.csv:
+    get:
+      tags: [plan]
+      operationId: downloadPlanCsv
+      x-roles: [admin, planner, field]
+      summary: Deliverable 3 (one row per zone)
+      responses: { '200': { description: CSV file, content: { text/csv: { schema: { type: string } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /plan/{zoneId}:
+    get:
+      tags: [plan]
+      operationId: getPlanZone
+      x-roles: [admin, planner, field]
+      summary: Zone plan with per-property detail (measure, rules, order, score before/after)
+      parameters: [{ $ref: '#/components/parameters/ZoneId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PlanZoneDetail' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/NoPublishedEdition' }
+  /simulations:
+    post:
+      tags: [plan]
+      operationId: simulatePlan
+      x-roles: [admin, planner]
+      summary: Recompute the plan with measures applied (before/after and reduction target); not persisted
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PlanSimulationRequest' } } } }
+      responses:
+        '200': { description: "Before/after, critical properties that drop, people, vulnerable population", content: { application/json: { schema: { $ref: '#/components/schemas/PlanSimulationResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/NoPublishedEdition' }
+        '503': { $ref: '#/components/responses/RiskUnavailable' }
+  /indicators:
+    get:
+      tags: [plan]
+      operationId: getIndicators
+      x-roles: [admin, planner, field]
+      summary: Properties and people by level; children under 5, older adults and people with disability in critical
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Indicators' } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+
+  # ---------- Public ----------
+  /public/aggregates:
+    get:
+      tags: [public]
+      operationId: getPublicAggregates
+      security: []
+      summary: Aggregates by zone or neighborhood (small cells suppressed); no ids nor households
+      parameters: [{ name: territorialLevel, in: query, schema: { type: string, enum: [zone, neighborhood], default: zone } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PublicAggregates' } } } } }
+
+  # ---------- Users and field ----------
+  # ---------- Sessions ----------
+  /me/sessions:
+    get:
+      tags: [users]
+      operationId: listMySessions
+      summary: Active sessions (devices) of the current user
+      description: Any authenticated user. A revoked device stops working server-side at once; its 5-minute session cookie cache can still answer until it expires.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/MyDeviceSession' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /me/sessions/revoke-all:
+    post:
+      tags: [users]
+      operationId: revokeAllMySessions
+      summary: Log out of all devices, this one included (clears this browser's session cookies)
+      responses:
+        '204': { description: All sessions revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /admin/sessions:
+    get:
+      tags: [users]
+      operationId: listActiveSessions
+      x-roles: [admin]
+      summary: Active sessions of every user (at most 1000, most recent activity first)
+      parameters:
+        - { name: userId, in: query, schema: { type: string }, description: Only this user's sessions }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AdminDeviceSession' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/sessions/{sessionId}/revoke:
+    post:
+      tags: [users]
+      operationId: revokeSession
+      x-roles: [admin]
+      summary: Revoke one session. Audited. An admin cannot revoke another admin's sessions (403, D-029).
+      parameters: [{ name: sessionId, in: path, required: true, schema: { type: string } }]
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/users/{userId}/sessions/revoke:
+    post:
+      tags: [users]
+      operationId: revokeUserSessions
+      x-roles: [admin]
+      summary: Log a user out of all devices. Audited. Not allowed on another admin (403, D-029).
+      parameters: [{ name: userId, in: path, required: true, schema: { type: string } }]
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /users:
+    get:
+      tags: [users]
+      operationId: listUsers
+      x-roles: [admin]
+      summary: List users
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/User' } } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+    post:
+      tags: [users]
+      operationId: createUser
+      x-roles: [admin]
+      summary: Create a user with a role (admin, planner, field)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewUser' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /users/{userId}/deactivate:
+    post:
+      tags: [users]
+      operationId: deactivateUser
+      x-roles: [admin]
+      summary: Soft delete. An admin cannot deactivate another admin.
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200': { description: Deactivated, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '403': { description: "`CANNOT_DEACTIVATE_ADMIN`", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /users/{userId}/restore:
+    post:
+      tags: [users]
+      operationId: restoreUser
+      x-roles: [admin]
+      summary: Restore a deactivated user
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /users/{userId}/zone:
+    put:
+      tags: [users]
+      operationId: assignFieldZone
+      x-roles: [planner]
+      summary: Assign a zone to a field user (one active zone; reassigning soft-deletes the previous one)
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ZoneAssignment' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FieldAssignment' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /visits:
+    get:
+      tags: [users]
+      operationId: listVisits
+      x-roles: [admin, planner, field]
+      summary: Zone visits (field only sees its own zone)
+      description: Pending visits (critical level, 2026 construction without visit, imputed data at high level) by risk rank, then recorded visits.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [pending, done] } }
+        - { name: zoneId, in: query, description: Admin and planner only; field users always get their zone., schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Visit' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: "`FIELD_ZONE_NOT_ASSIGNED` or `NO_PUBLISHED_EDITION`", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      tags: [users]
+      operationId: createVisit
+      x-roles: [field]
+      summary: Record a visit with the device position
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewVisit' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Visit' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Role not allowed or property outside the field user's zone, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ---------- Family ----------
+  /households/{householdId}/invitation:
+    post:
+      tags: [family]
+      operationId: createFamilyInvitation
+      x-roles: [planner]
+      summary: Generate a family invitation link (UUID v7, 7-day expiry) and its QR code
+      parameters: [{ $ref: '#/components/parameters/HouseholdId' }]
+      responses:
+        '201': { description: Link and QR (the token is shown only once; its hash is stored), content: { application/json: { schema: { $ref: '#/components/schemas/Invitation' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /households/{householdId}/invitations:
+    get:
+      tags: [family]
+      operationId: listHouseholdInvitations
+      x-roles: [planner, admin]
+      summary: Invitation history of a household (generated, used, expired, revoked). Never includes tokens.
+      parameters: [{ $ref: '#/components/parameters/HouseholdId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/InvitationRecord' } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /zones/{zoneId}/invitations:
+    get:
+      tags: [family]
+      operationId: listZoneInvitations
+      x-roles: [planner, admin]
+      summary: Households of a zone with the state of their latest invitation (no names or contacts)
+      parameters: [{ $ref: '#/components/parameters/ZoneId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ZoneInvitations' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [family]
+      operationId: createZoneInvitations
+      x-roles: [planner]
+      summary: Printable batch, a new invitation (QR) per selected household of the zone (max 100). Revokes the previous active ones. Audited.
+      parameters: [{ $ref: '#/components/parameters/ZoneId' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/InvitationBatchRequest' } } } }
+      responses:
+        '201': { description: Cards with link and QR (tokens shown only once), content: { application/json: { schema: { $ref: '#/components/schemas/InvitationBatch' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { description: "`RATE_LIMITED`", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /invitations/{invitationId}/revoke:
+    post:
+      tags: [family]
+      operationId: revokeFamilyInvitation
+      x-roles: [planner, admin]
+      summary: Revoke an active invitation. Audited.
+      parameters: [{ name: invitationId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Revoked, content: { application/json: { schema: { type: object, required: [id, status], properties: { id: { type: string, format: uuid }, status: { type: string, enum: [revoked] } } } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /invitations/{token}/status:
+    get:
+      tags: [family]
+      operationId: getInvitationTokenStatus
+      security: []
+      summary: Whether a scanned link still works (rate limited per address; no personal data)
+      parameters: [{ name: token, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/InvitationTokenStatus' } } } }
+        '429': { description: "`RATE_LIMITED`", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /invitations/{token}/signup:
+    post:
+      tags: [family]
+      operationId: signupWithInvitation
+      security: []
+      summary: Family member signup with the link; creates a family-role user linked to the household
+      parameters: [{ name: token, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/FamilySignupRequest' } } } }
+      responses:
+        '201': { description: Account created. Sign in via Better Auth to start a session., content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        '409': { description: Email already in use, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '410': { description: "`INVITATION_EXPIRED`: link expired or revoked", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /family/profile:
+    get:
+      tags: [family]
+      operationId: getFamilyProfile
+      x-roles: [family]
+      summary: My household profile (level and what to do)
+      parameters:
+        - { name: X-Family-Invitation, in: header, schema: { type: string, format: uuid }, description: Invitation used to link a pre-provisioned family session on first access. }
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyProfile' } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /family/consent:
+    post:
+      tags: [family]
+      operationId: updateFamilyConsent
+      x-roles: [family]
+      summary: Opt in or out of notifications per channel
+      parameters:
+        - { name: X-Family-Invitation, in: header, schema: { type: string, format: uuid }, description: Invitation used to link a pre-provisioned family session on first access. }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConsentRequest' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyProfile' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /family/push/status:
+    get:
+      tags: [family]
+      operationId: getFamilyPush
+      x-roles: [family]
+      summary: "Browser push (Web Push) state of the household. `publicKey` is the VAPID key the browser needs to subscribe; it is null in simulation."
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyPushStatus' } } } }, '403': { $ref: '#/components/responses/Forbidden' } }
+  /family/push/subscribe:
+    post:
+      tags: [family]
+      operationId: subscribeFamilyPush
+      x-roles: [family]
+      summary: "Register this phone or browser for push alerts and record the household's push consent (Ley 1581). Send `{ simulated: true }` instead of a subscription while the server runs in simulation."
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyPushSubscribeRequest' } } } }
+      responses:
+        '201': { description: Registered, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyPushResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { description: Push is not configured on this server }
+  /family/push/unsubscribe:
+    post:
+      tags: [family]
+      operationId: unsubscribeFamilyPush
+      x-roles: [family]
+      summary: "Turn push alerts off for one device (`endpoint`) or for every device of the household. Consent is withdrawn when no device is left."
+      requestBody: { required: false, content: { application/json: { schema: { type: object, properties: { endpoint: { type: string } } } } } }
+      responses: { '201': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyPushResult' } } } } }
+  /family/push/test:
+    post:
+      tags: [family]
+      operationId: testFamilyPush
+      x-roles: [family]
+      summary: "Send a clearly labeled test notification to the household's devices (demo button)"
+      responses:
+        '201': { description: Sent, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyPushTestResult' } } } }
+        '409': { description: No device registered yet }
+  /family/phone:
+    get:
+      tags: [family]
+      operationId: getFamilyPhone
+      x-roles: [family]
+      summary: Verified mobile number of the household (masked) and any pending verification
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyPhoneStatus' } } } }, '403': { $ref: '#/components/responses/Forbidden' } }
+    delete:
+      tags: [family]
+      operationId: removeFamilyPhone
+      x-roles: [family]
+      summary: Remove the registered number (SMS and WhatsApp stop reaching the household)
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyPhoneStatus' } } } } }
+  /family/phone/request-code:
+    post:
+      tags: [family]
+      operationId: requestFamilyPhoneCode
+      x-roles: [family]
+      summary: Send a one-time code (10 min, 5 attempts) to a Colombian mobile number by SMS or WhatsApp (Twilio)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PhoneCodeRequest' } } } }
+      responses:
+        '200': { description: Code sent, content: { application/json: { schema: { $ref: '#/components/schemas/PhoneCodeSent' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { description: Too many requests (1 per minute, 5 per hour per household and per number) }
+  /family/phone/confirm:
+    post:
+      tags: [family]
+      operationId: confirmFamilyPhoneCode
+      x-roles: [family]
+      summary: Confirm the code; the number is stored encrypted and becomes reachable by SMS and WhatsApp
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PhoneCodeConfirm' } } } }
+      responses:
+        '200': { description: Verified, content: { application/json: { schema: { $ref: '#/components/schemas/FamilyPhoneStatus' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '410': { description: The code expired }
+        '429': { description: No attempts left }
+  /webhooks/twilio/status:
+    post:
+      tags: [messages]
+      operationId: twilioStatusCallback
+      x-roles: []
+      summary: Twilio delivery status callback (form-encoded, authenticated with X-Twilio-Signature)
+      requestBody: { required: true, content: { application/x-www-form-urlencoded: { schema: { type: object } } } }
+      responses: { '204': { description: Applied }, '401': { $ref: '#/components/responses/Unauthorized' } }
+
+  # ---------- Notifications ----------
+  /notifications:
+    get:
+      tags: [notifications]
+      operationId: listNotifications
+      x-roles: [admin, planner]
+      summary: List notifications (drafts and simulated sends)
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Notification' } } } } }, '401': { $ref: '#/components/responses/Unauthorized' }, '403': { $ref: '#/components/responses/Forbidden' } }
+    post:
+      tags: [notifications]
+      operationId: createNotificationDraft
+      x-roles: [planner]
+      summary: Alert draft (zone, channel, template); targeted messages only reach households that accept notifications
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewNotification' } } } }
+      responses:
+        '201': { description: Preview with counts, content: { application/json: { schema: { $ref: '#/components/schemas/Notification' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /notifications/{notificationId}/approve:
+    post:
+      tags: [notifications]
+      operationId: approveNotification
+      x-roles: [planner]
+      summary: Approve and send via NotificationProvider (SimulationProvider in simulation; Twilio with test numbers)
+      parameters: [{ $ref: '#/components/parameters/NotificationId' }]
+      responses:
+        '202': { description: Queued (simulated), content: { application/json: { schema: { $ref: '#/components/schemas/Notification' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  # --- messages (feature/message-queue, appended) ---
+  /messages/dispatch:
+    post:
+      tags: [messages]
+      operationId: dispatchMessages
+      x-roles: [admin, planner]
+      summary: Queue one message per consenting household x channel of a zone (Ley 1581 checked twice, at queue and send time)
+      description: Give zoneId or the id of an approved notification. Critical properties get priority 1. Simulated providers only in APP_MODE=simulation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channels]
+              properties:
+                zoneId: { type: string, example: ZD-02 }
+                notificationId: { type: string, format: uuid }
+                channels: { type: array, minItems: 1, items: { type: string, enum: [email, sms, whatsapp, push] } }
+                minLevel: { type: string, enum: [low, medium, high, critical], description: Only properties at or above this level }
+      responses:
+        '202':
+          description: Dispatch stored and jobs queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  zoneId: { type: string }
+                  zoneName: { type: string }
+                  channels: { type: array, items: { type: string } }
+                  notificationId: { type: string, format: uuid, nullable: true }
+                  simulated: { type: boolean }
+                  householdsTotal: { type: integer }
+                  messagesQueued: { type: integer }
+                  skippedWithoutConsent: { type: integer }
+                  byLevel: { type: object, additionalProperties: { type: integer } }
+                  createdAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /messages/dashboard:
+    get:
+      tags: [messages]
+      operationId: getMessagesDashboard
+      x-roles: [admin, planner]
+      summary: Pending, sent and failed totals, counts by channel and level, live queue counters and recent dispatches
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /messages:
+    get:
+      tags: [messages]
+      operationId: listMessages
+      x-roles: [admin, planner]
+      summary: Outbox page (masked recipients only), ordered by priority
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [queued, sending, sent, sent_simulated, failed, cancelled] } }
+        - { name: channel, in: query, schema: { type: string, enum: [email, sms, whatsapp, push] } }
+        - { name: dispatchId, in: query, schema: { type: string, format: uuid } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200': { description: "{ items, total, limit, offset }", content: { application/json: { schema: { type: object } } } }
+  /messages/{messageId}:
+    get:
+      tags: [messages]
+      operationId: getMessage
+      x-roles: [admin, planner]
+      summary: One message with its rendered HTML (email)
+      parameters: [{ name: messageId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /messages/{messageId}/retry:
+    post:
+      tags: [messages]
+      operationId: retryMessage
+      x-roles: [admin]
+      summary: Queue a failed message again
+      parameters: [{ name: messageId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '202': { description: Queued again, content: { application/json: { schema: { type: object } } } }
+        '409': { description: Only failed messages can be retried }
+  /messages/templates:
+    get:
+      tags: [messages]
+      operationId: listMessageTemplates
+      x-roles: [admin, planner]
+      summary: Email, SMS and WhatsApp templates per risk level (subject, length, SMS segments)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object } } } }
+  /messages/templates/{channel}/{level}/preview:
+    get:
+      tags: [messages]
+      operationId: previewMessageTemplate
+      x-roles: [admin, planner]
+      summary: Render a template with sample data (html for email; text and GSM-7 segments for SMS)
+      parameters:
+        - { name: channel, in: path, required: true, schema: { type: string, enum: [email, sms, whatsapp, push] } }
+        - { name: level, in: path, required: true, schema: { type: string, enum: [low, medium, high, critical] } }
+        - { name: zoneName, in: query, schema: { type: string, maxLength: 60 } }
+      responses:
+        '200': { description: "{ version, channel, level, templateId, subject, text, html, segments }", content: { application/json: { schema: { type: object } } } }
+
+  # ---------- Audit log ----------
+  /audit-log:
+    get:
+      tags: [audit]
+      operationId: listAuditLog
+      x-roles: [admin]
+      summary: Staff actions, newest first (keyset pagination)
+      parameters:
+        - { name: actorId, in: query, schema: { type: string } }
+        - { name: action, in: query, description: Prefix match (e.g. `ingestions.`), schema: { type: string } }
+        - { name: entityType, in: query, schema: { type: string } }
+        - { name: entityId, in: query, schema: { type: string } }
+        - { name: outcome, in: query, schema: { $ref: '#/components/schemas/AuditOutcome' } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: before, in: query, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AuditLogPage' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /audit-log.csv:
+    get:
+      tags: [audit]
+      operationId: exportAuditLogCsv
+      x-roles: [admin]
+      summary: Same filters as listAuditLog, up to 5000 rows (the export itself is audited)
+      responses:
+        '200': { description: CSV, content: { text/csv: { schema: { type: string } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ---------- Field visits ----------
+  /visits/{visitId}:
+    get:
+      tags: [field]
+      operationId: getVisit
+      x-roles: [admin, planner, field]
+      summary: A recorded visit
+      parameters: [{ name: visitId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Visit' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /visits/{visitId}/photos:
+    post:
+      tags: [field]
+      operationId: addVisitPhoto
+      x-roles: [field]
+      summary: Add a photo (JPEG, PNG or WebP, ≤ 5 MB, ≤ 3 per visit); EXIF and text metadata are removed
+      parameters: [{ name: visitId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content: { multipart/form-data: { schema: { type: object, required: [photo], properties: { photo: { type: string, format: binary } } } } }
+      responses:
+        '201': { description: Stored, content: { application/json: { schema: { $ref: '#/components/schemas/VisitPhoto' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: Only the officer who recorded the visit, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: Photo limit reached, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /visits/{visitId}/photos/{photoId}:
+    get:
+      tags: [field]
+      operationId: getVisitPhoto
+      x-roles: [admin, planner, field]
+      summary: Photo bytes (private, no-store; field users only for their zone). Audited.
+      parameters:
+        - { name: visitId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: photoId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Image, content: { image/jpeg: { schema: { type: string, format: binary } }, image/png: { schema: { type: string, format: binary } }, image/webp: { schema: { type: string, format: binary } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /visits/{visitId}/deactivate:
+    post:
+      tags: [field]
+      operationId: deactivateVisit
+      x-roles: [field, planner]
+      summary: Soft delete a visit and its photos (author or planner); the property goes back to pending
+      parameters: [{ name: visitId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/VisitDeactivation' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /field/assignment:
+    get:
+      tags: [field]
+      operationId: getMyFieldAssignment
+      x-roles: [field]
+      summary: Zone assigned to the calling field user
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/MyFieldAssignment' } } } } }
+  /field/assignments:
+    get:
+      tags: [field]
+      operationId: listFieldAssignments
+      x-roles: [admin, planner]
+      summary: Active field users and their zone
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/FieldUser' } } } } } }
+
+  # ---------- Consent (Ley 1581) ----------
+  /consent/policy:
+    get:
+      tags: [consent]
+      operationId: getConsentPolicy
+      security: []
+      summary: Current privacy notice
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ConsentPolicy' } } } }
+  /consent/records:
+    post:
+      tags: [consent]
+      operationId: recordConsent
+      x-roles: [field, planner]
+      summary: Consent given or revoked in person after reading the notice (field users only for their zone)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConsentRecordRequest' } } } }
+      responses:
+        '201': { description: Recorded, content: { application/json: { schema: { $ref: '#/components/schemas/ConsentRecord' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: Outdated notice version or no published edition, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /consent/check:
+    post:
+      tags: [consent]
+      operationId: checkConsent
+      x-roles: [admin, planner]
+      summary: Pre-send check for the message queue (call it right before each send)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConsentCheckRequest' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ConsentCheckResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /properties/{propertyId}/consents:
+    get:
+      tags: [consent]
+      operationId: listPropertyHouseholdConsents
+      x-roles: [field, planner]
+      summary: Households of a property with their current consent (field users only for their zone)
+      parameters: [{ $ref: '#/components/parameters/PropertyId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/PropertyHouseholdConsent' } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /households/{householdId}/consents:
+    get:
+      tags: [consent]
+      operationId: getHouseholdConsents
+      x-roles: [admin, planner]
+      summary: Current decision per channel and full consent history (proof of consent)
+      parameters: [{ $ref: '#/components/parameters/HouseholdId' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/HouseholdConsentHistory' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ---------- Reports ----------
+  /reports/zones.pdf:
+    get:
+      tags: [reports]
+      operationId: downloadAllZonesReport
+      x-roles: [admin, planner]
+      summary: PDF with every zone in priority order, then one section per zone. Audited.
+      responses:
+        '200': { description: PDF, content: { application/pdf: { schema: { type: string, format: binary } } } }
+        '409': { $ref: '#/components/responses/NoPublishedEdition' }
+  /reports/zones/{zoneId}.pdf:
+    get:
+      tags: [reports]
+      operationId: downloadZoneReport
+      x-roles: [admin, planner]
+      summary: PDF of one zone (risk distribution, the four measures, reduction target, cost, prioritized properties). Audited.
+      parameters: [{ $ref: '#/components/parameters/ZoneId' }]
+      responses:
+        '200': { description: PDF, content: { application/pdf: { schema: { type: string, format: binary } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
