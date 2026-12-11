@@ -2,6 +2,7 @@
 
 Este repositorio independiente incluye el [vigía para tableta y el modo carro](docs/design/DEVICE-VIEWS.md). Para probarlos, abre `/tablet` o `/drive` con el frontend en ejecución.
 
+Consulta el [árbol del repositorio y su relación con KillaConnect](docs/repository-tree.md).
 
 Herramienta web de planeación de la prevención del riesgo para el reto **Territorio Previene** (Hackatón Territorios Inteligentes, reto *Prevención del Riesgo en el Territorio*). Trabaja sobre el **sample oficial** (910 inmuebles, 1.220 hogares, 4.560 personas, 14 zonas). Todos los datos son sintéticos.
 
